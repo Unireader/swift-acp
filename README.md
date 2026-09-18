@@ -567,20 +567,14 @@ if let method = agent.distribution.preferred(for: .current) {
 
 This SDK implements the [Agent Client Protocol](https://agentclientprotocol.com/) specification.
 
-See the `reference/` directory for:
-- `reference/agent-client-protocol/` - Protocol specification
-- `reference/rust-sdk/` - Reference Rust implementation
-- `reference/registry/` - Agent registry specification
-- `reference/typescript-sdk/` - Official TypeScript SDK
-- `reference/python-sdk/` - Official Python SDK
-- `reference/kotlin-sdk/` - Official Kotlin SDK
-- `reference/PARSING_LOGIC_COMPARISON.md` - Cross-SDK JSON-RPC parsing behavior matrix
+See [`reference/README.md`](reference/README.md) for links to the protocol specification,
+the official Rust / TypeScript / Python / Kotlin SDKs and the agent registry, together with
+the commits the wire models were last aligned against.
+`reference/PARSING_LOGIC_COMPARISON.md` is the cross-SDK JSON-RPC parsing behavior matrix.
 
-Those directories are tracked as git submodules. Refresh them with:
-
-```bash
-git submodule update --init --remote reference/agent-client-protocol reference/rust-sdk reference/registry reference/typescript-sdk reference/python-sdk reference/kotlin-sdk
-```
+> **Fork note (`Unireader/swift-acp`):** the reference repositories are no longer git
+> submodules — SwiftPM checks out a dependency's submodules recursively, which made every
+> consumer download all six repositories.
 
 ## License
 

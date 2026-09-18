@@ -67,8 +67,7 @@ Default implementations: `ACPFileSystemDelegate`, `ACPTerminalDelegate`
 
 ## Protocol Reference
 
-- `reference/agent-client-protocol/` - ACP specification
-- `reference/rust-sdk/` - Reference Rust implementation
+- `reference/README.md` - links to the ACP specification and the official SDKs (Rust is the primary reference); not submodules, do not re-add them
 
 ## Swift Concurrency
 
