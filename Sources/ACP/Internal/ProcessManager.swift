@@ -20,7 +20,8 @@ actor ACPProcessManager {
     private var stdoutPipe: Pipe?
     private var stderrPipe: Pipe?
 
-    private var readBuffer: Data = Data()
+    /// Splits stdout into messages (Unireader fork: incremental scan, see `JSONMessageFramer`).
+    private var framer = JSONMessageFramer()
     private var largeBufferDumpCount: Int = 0
     private var lastLargeBufferDumpSize: Int = 0
 
@@ -28,7 +29,6 @@ actor ACPProcessManager {
     private let decoder: JSONDecoder
     private let logger: Logger
 
-    private static let largeBufferWarningThreshold = 200000
     private static let largeBufferDumpMinGrowth = 8192
     private static let maxLargeBufferDumps = 3
 
@@ -232,7 +232,7 @@ actor ACPProcessManager {
         stdoutPipe = nil
         stderrPipe = nil
 
-        readBuffer.removeAll()
+        framer.removeAll()
     }
 
     // MARK: - I/O Operations
@@ -352,7 +352,7 @@ actor ACPProcessManager {
     }
 
     private func processIncomingData(_ data: Data) async {
-        readBuffer.append(data)
+        framer.append(data)
 
         await drainBufferedMessages()
     }
@@ -407,7 +407,7 @@ actor ACPProcessManager {
         stderrPipe = nil
         process = nil
         processGroupId = nil
-        readBuffer.removeAll()
+        framer.removeAll()
     }
 
     // MARK: - JSON Message Parsing
@@ -419,129 +419,29 @@ actor ACPProcessManager {
     }
 
     private func popNextMessage() -> Data? {
-        let whitespace: Set<UInt8> = [0x20, 0x09, 0x0D, 0x0A]
-        parseLoop: while true {
-            while let first = readBuffer.first, whitespace.contains(first) {
-                readBuffer.removeFirst()
+        framer.next { event in
+            switch event {
+            case .discardedPrefix(let n):
+                logger.debug("Discarded \(n) non-JSON prefix bytes before JSON start")
+            case .discardedLine(let n):
+                logger.debug("Discarded non-JSON stdout line (\(n) bytes)")
+            case .discardedNonJSON(let n):
+                logger.warning("Discarding \(n) bytes of non-JSON stdout")
+            case .discardedMalformedSegment(let n):
+                logger.warning("Discarded malformed JSON-like segment (\(n) bytes)")
+            case .discardedMalformedLine(let n):
+                logger.warning("Discarded malformed JSON stdout line (\(n) bytes)")
+            case .largeBuffer(let n):
+                logger.warning("Large buffer (\(n) bytes) without complete JSON message")
             }
-
-            guard !readBuffer.isEmpty else {
-                return nil
-            }
-
-            guard let first = readBuffer.first else { return nil }
-
-            if first != 0x7B && first != 0x5B {
-                if let jsonStart = readBuffer.firstIndex(where: { $0 == 0x7B || $0 == 0x5B }) {
-                    let dropCount = readBuffer.distance(from: readBuffer.startIndex, to: jsonStart)
-                    if dropCount > 0 {
-                        readBuffer.removeFirst(min(dropCount, readBuffer.count))
-                        logger.debug("Discarded \(dropCount) non-JSON prefix bytes before JSON start")
-                    }
-                    continue
-                }
-
-                if let newline = readBuffer.firstIndex(of: 0x0A) {
-                    let dropped = readBuffer.prefix(upTo: newline)
-                    let removeCount = readBuffer.distance(from: readBuffer.startIndex, to: newline) + 1
-                    readBuffer.removeFirst(min(removeCount, readBuffer.count))
-                    if !dropped.isEmpty {
-                        logger.debug("Discarded non-JSON stdout line (\(dropped.count) bytes)")
-                    }
-                    continue
-                }
-
-                if readBuffer.count > 4096 {
-                    logger.warning("Discarding \(self.readBuffer.count) bytes of non-JSON stdout")
-                    self.readBuffer.removeAll(keepingCapacity: true)
-                }
-                return nil
-            }
-            let bytes = Array(readBuffer)
-
-            var depth = 0
-            var inString = false
-            var escaped = false
-
-            for endIndex in 0..<bytes.count {
-                let byte = bytes[endIndex]
-
-                if inString {
-                    if escaped {
-                        escaped = false
-                        continue
-                    }
-                    if byte == 0x5C {
-                        escaped = true
-                        continue
-                    }
-                    if byte == 0x22 {
-                        inString = false
-                    }
-                    continue
-                }
-
-                if byte == 0x22 {
-                    inString = true
-                    continue
-                }
-
-                if byte == 0x7B || byte == 0x5B {
-                    depth += 1
-                } else if byte == 0x7D || byte == 0x5D {
-                    depth -= 1
-                    if depth == 0 {
-                        let candidate = Data(bytes[0...endIndex])
-                        if isValidJSONObjectMessage(candidate) {
-                            let removeCount = min(endIndex + 1, readBuffer.count)
-                            readBuffer.removeFirst(removeCount)
-                            return candidate
-                        }
-
-                        // Malformed JSON-like object: drop one byte and retry to re-sync.
-                        logger.warning("Discarded malformed JSON-like segment (\(candidate.count) bytes)")
-                        readBuffer.removeFirst(min(1, readBuffer.count))
-                        continue parseLoop
-                    }
-                }
-            }
-
-            if let newline = readBuffer.firstIndex(of: 0x0A) {
-                let line = Data(readBuffer.prefix(upTo: newline))
-                if !line.isEmpty, !isValidJSONObjectMessage(line) {
-                    let removeCount = readBuffer.distance(from: readBuffer.startIndex, to: newline) + 1
-                    readBuffer.removeFirst(min(removeCount, readBuffer.count))
-                    logger.warning("Discarded malformed JSON stdout line (\(line.count) bytes)")
-                    continue
-                }
-            }
-
-            if readBuffer.count > Self.largeBufferWarningThreshold {
-                logger.warning("Large buffer (\(self.readBuffer.count) bytes) without complete JSON message")
-            }
-
-            return nil
         }
-    }
-
-    private func isValidJSONObjectMessage(_ data: Data) -> Bool {
-        guard let object = try? JSONSerialization.jsonObject(with: data) else {
-            return false
-        }
-
-        if object is [String: Any] || object is [Any] {
-            return true
-        }
-
-        return false
     }
 
     private func flushRemainingBufferIfNeeded() async {
         await drainBufferedMessages()
 
-        if !readBuffer.isEmpty {
-            let remaining = readBuffer
-            readBuffer.removeAll(keepingCapacity: true)
+        if !framer.isEmpty {
+            let remaining = framer.takeRemaining()
             if !remaining.isEmpty {
                 await onDataReceived?(remaining)
             }
